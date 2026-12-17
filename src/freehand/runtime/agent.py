@@ -790,6 +790,9 @@ class Agent:
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
         self._cancel_lock = threading.Lock() # synchronizes cancel() with process / socket registration
         self._procs: set[subprocess.Popen] = set()
+        self.t3 = False
+        self.turn_gate: threading.Event | None = None
+        self.resume_input: tuple[str, list[str]] | None = None
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
@@ -874,7 +877,12 @@ class Agent:
                 except Exception:  # noqa: BLE001
                     pass
 
+        if getattr(self.provider, "_local_ws", None):
+            self.provider.close()
+
     def _check_cancel(self) -> None:
+        if self.turn_gate is not None and not self.turn_gate.is_set():
+            self.turn_gate.wait()
         if self._cancel.is_set():
             raise Cancelled()
 
@@ -1468,6 +1476,13 @@ class Agent:
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
                      latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
 
+        # No periodic directory scan. Only an opted-in T3 usage mirror needs the new record.
+        if __package__ == "freehand.runtime" and self.h.parent.name == "sessions":
+            with contextlib.suppress(Exception):
+                from freehand.t3 import usage
+                if self.h.parent == usage.SESSIONS_DIR and (self.t3 or usage.MIRROR_ROOT.is_dir()):
+                    usage.sync(self.h.name)
+
     def compaction_event(self, kind: str, **fields: Any) -> None:
         self.journal(kind, **fields)
         self.observe(kind, **fields)
@@ -1822,6 +1837,15 @@ class Agent:
         self.save_meta()
 
     def run_turn(self, interactive: bool = False) -> tuple[str, str]:
+        # Standalone task containers only carry runtime/, without the interactive slash commands.
+        if __package__ == "freehand.runtime" and self.items and self.items[-1].get("role") == "user":
+            from freehand import goal
+            cmd = goal.invocation(self.items[-1])
+            if cmd is not None:
+                return goal.run(self, interactive, *cmd)
+        return self._run_turn(interactive)
+
+    def _run_turn(self, interactive: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
@@ -1875,6 +1899,10 @@ class Agent:
                     self.save_transcript()
             if deadline and latest_deadline(self.items) != deadline:
                 return "error", "The transcript edit changed the Persistent reasoning deadline. Restore it to continue."
+            if self.resume_input is not None:
+                from freehand.t3.resume import deduplicate
+                resume, self.resume_input = self.resume_input, None
+                deduplicate(self, *resume)
             self.observe("model_call", turn=m["turn"])
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
@@ -1972,6 +2000,11 @@ class Agent:
             if not calls and not reply.strip() and resp.get("status") != "incomplete":
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
+                if (self.t3 and interactive and m["turn"] == start_turn + 1
+                        and self.provider.name == "openai-responses" and _providers.silent_final(resp)):
+                    self.save_transcript()
+                    self.journal("silent_reply", phase="final_answer")
+                    return "replied", ""
                 empty_replies += 1
                 self.items.extend(item for item in new_items if persistent or item.get("role") == "user")
                 self.save_transcript()

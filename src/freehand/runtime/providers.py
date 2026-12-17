@@ -258,6 +258,22 @@ def time_reminder(timestamp: float) -> str:
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
+def silent_final(response):
+    if (response.get('status') != 'completed' or response.get('error')
+            or response.get('incomplete_details') or response.get('_steered')):
+        return False
+    outputs = [o for o in response.get('output') or [] if o.get('type') != 'reasoning']
+    if len(outputs) != 1:
+        return False
+    msg = outputs[0]
+    if (msg.get('type'), msg.get('role'), msg.get('phase'), msg.get('status')) != (
+            'message', 'assistant', 'final_answer', 'completed'):
+        return False
+    content = msg.get('content') or []
+    return (isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+            and content[0].get('type') == 'output_text' and content[0].get('text') == '')
+
+
 class Responses:
     """OpenAI Responses API (also the ChatGPT sign-in route). The transcript is the `input` item list."""
 
@@ -408,7 +424,15 @@ class Responses:
             body["prompt_cache_key"] = agent.meta["session_id"]
         if cfg.get("max_output_tokens") and not plan:            # rejected with a ChatGPT sign-in
             body["max_output_tokens"] = int(cfg["max_output_tokens"])
+        if getattr(agent, "t3", False) and not plan:
+            from freehand.t3.cache import cache_instructions
+            return cache_instructions(agent, body)
         return body
+
+    def close(self) -> None:
+        state = getattr(self, "_local_ws", None)
+        if state:
+            state.clear()
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         cfg = agent.cfg
@@ -436,7 +460,11 @@ class Responses:
                 agent.fallback_http(f"WebSocket connection failed ({exc}).")
         agent._last_transport = "http"
         agent._response_started = False
-        out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
+        post = _post
+        if __package__ == "freehand.runtime" and (cfg.get("api_key_env") == "FREEHAND_CLIPROXY_API_KEY"
+                                                   or hasattr(self, "_local_ws")):
+            from .incremental import post
+        out = post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
         # read_stream returns only a completed or incomplete response; a service that ignored "stream" (or a JSON
         # route) answers with one object, which must be one too.
         return check_json_reply(out, lambda d: d.get("status") in ("completed", "incomplete")

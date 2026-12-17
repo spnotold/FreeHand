@@ -1,5 +1,5 @@
-"""Slash commands that are messages: the person's own (a Markdown file each), the skills by name, and two that come
-with Freehand (/init, /review). Typed as `/name more words`, they send their text to the model, with the words put
+"""Slash commands that are messages: the person's own (a Markdown file each), the skills by name, and commands that come
+with Freehand (/init, /review, /goal). Typed as `/name more words`, they send their text to the model, with the words put
 in at `$ARGUMENTS` (or after it). They decide nothing for the model: they are what the person would type, kept.
 
 Where they are looked for, a later one replacing an earlier one of the same name:
@@ -12,11 +12,12 @@ import re
 from pathlib import Path
 from typing import Any
 
-from freehand import session
+from freehand import goal, session
 from freehand.runtime import auth
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 BUILTIN = {
+    "goal": (goal.DESCRIPTION, "/goal " + goal.MARK + "$ARGUMENTS" + goal.MARK),
     "init": ("write an AGENTS.md for this repository",
              "Look through this repository and write an AGENTS.md at its root for coding agents that work here: "
              "how to set it up, build, lint and run the tests (the exact commands), how the code is laid out, and "

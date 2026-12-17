@@ -34,6 +34,7 @@ Issues = "https://github.com/microsoft/FreeHand/issues"
 
 [project.scripts]
 freehand = "freehand.cli:main"
+freehand-t3 = "freehand.t3.server:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pyflakes>=3"]
@@ -47,7 +48,7 @@ version = { attr = "freehand.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-freehand = ["prompt.md", "model-icons.json", "model-icons.LICENSE", "model-metadata.json", "runtime/*.sh", "web/*"]
+freehand = ["prompt.md", "goal.md", "t3/*.cjs", "model-icons.json", "model-icons.LICENSE", "model-metadata.json", "runtime/*.sh", "web/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "tests"]

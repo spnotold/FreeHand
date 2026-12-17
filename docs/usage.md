@@ -146,6 +146,8 @@ it was. `/NAME` (a skill's name) asks the model to use that skill.
 
 ### Independent shell commands
 
+For T3 installation and optional features, see [the harness profile](harness.md).
+
 The model can pass `bash` a single `command` string as before, or a list of independent commands. For example,
 `{"command": ["git status --short", "git diff --stat"], "description": "Inspect local changes"}` runs two shells
 and returns one result in list order. `max_concurrency` sets how many may run at a time (default: all, up to 64).
