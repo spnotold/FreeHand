@@ -126,8 +126,11 @@ def test_initialize_validation_and_stdout(peers, tmp_path):
     assert not json.loads((session.sessions_dir() / sid / "config.json").read_text())["project_instructions"]
 
 
-def test_prompt_bash_stream_and_reload(peers, tmp_path):
-    srv = FakeResponses([[call("bash", 1, command="printf acp-demo > result.txt; printf running")],
+@pytest.mark.parametrize("batch", [False, True])
+def test_prompt_bash_stream_and_reload(peers, tmp_path, batch):
+    cmd = "printf acp-demo > result.txt; printf running"
+    command = [cmd, "echo second > other.txt"] if batch else cmd
+    srv = FakeResponses([[call("bash", 1, command=command)],
                          [say("Done ✓")], [say("Resumed")]])
     configure(srv)
     try:
@@ -136,10 +139,13 @@ def test_prompt_bash_stream_and_reload(peers, tmp_path):
         sid = peer.new(tmp_path)
         assert peer.response(peer.prompt(sid, "write a file"))["result"] == {"stopReason": "end_turn"}
         assert (tmp_path / "result.txt").read_text() == "acp-demo"
+        if batch:
+            assert (tmp_path / "other.txt").read_text() == "second\n"
         assert "Done ✓" in "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk"))
         starts = updates(peer, "tool_call")
         ends = updates(peer, "tool_call_update")
-        assert starts[0]["kind"] == "execute"
+        assert len(starts) == 1 and starts[0]["kind"] == "execute"
+        assert starts[0]["rawInput"]["command"] == command
         assert ends[-1]["toolCallId"] == starts[0]["toolCallId"] and ends[-1]["status"] == "completed"
         peer.close()
         resumed = peers()

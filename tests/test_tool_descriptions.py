@@ -13,7 +13,7 @@ from freehand.runtime.agent import tool_specs
 def test_tool_protocol_always_requires_description_and_returns_fresh_specs():
     specs = tool_specs("someone")
     params = specs[0]["parameters"]
-    assert set(params["properties"]) == {"command", "timeout_s", "description"}
+    assert set(params["properties"]) == {"command", "max_concurrency", "timeout_s", "description"}
     assert params["required"] == ["command", "description"]
     description = params["properties"]["description"]
     assert description["type"] == "string"
@@ -26,8 +26,10 @@ def test_tool_protocol_always_requires_description_and_returns_fresh_specs():
 
 @pytest.mark.parametrize("provider", ["openai-responses", "openai-chat", "anthropic"])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_descriptions_survive_all_providers_and_progress_toggle_without_extra_requests(tmp_path, provider, enabled):
-    args = {"command": "printf actual-output", "description": "检查回归测试"}
+@pytest.mark.parametrize("command", ["printf actual-output", ["true", "printf actual-output"]])
+def test_descriptions_survive_all_providers_and_progress_toggle_without_extra_requests(tmp_path, provider, enabled,
+                                                                                      command):
+    args = {"command": command, "description": "检查回归测试"}
     script = {"openai-responses": [[call("bash", 1, **args)], [say("Done")]],
               "openai-chat": [{"tool_calls": [("bash", args)]}, {"content": "Done"}],
               "anthropic": [[tool_use("bash", 1, **args)], [text("Done")]]}[provider]

@@ -42,8 +42,9 @@ import traceback
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 
 try:
     import fcntl
@@ -306,6 +307,9 @@ def tool_specs(user: str = "root") -> list[dict[str, Any]]:
     return specs
 
 
+MAX_SHELLS = 64  # Per call, not a limit on the number of commands.
+
+
 def _tool_specs(user: str) -> list[dict[str, Any]]:
     return [
     {
@@ -319,8 +323,15 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
         "parameters": {
             "type": "object",
             "properties": {
-                "command": {"type": "string"},
-                "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+                "command": {
+                    "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
+                    "description": "One command, or independent commands in parallel shells. Results in input order.",
+                },
+                "max_concurrency": {
+                    "type": "integer", "minimum": 1,
+                    "description": f"How many to run at once. Default: all (up to {MAX_SHELLS}); the rest queue.",
+                },
+                "timeout_s": {"type": "integer", "description": "seconds before each command is killed"},
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -374,7 +385,6 @@ def image_part(data: bytes) -> dict[str, Any] | None:
             "detail": "auto"}
 
 
-REQUIRED_ARGS = {"bash": ("command",)}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -392,10 +402,18 @@ def invalid_arguments(name: str | None, args: Any) -> str | None:
             return f"clock.sleep: supply only duration_ms, an integer from 1 to {_providers.MAX_SLEEP_MS}"
     if name == "clock.curr_time" and args:
         return "clock.curr_time takes no arguments"
-    missing = [k for k in REQUIRED_ARGS.get(str(name), ()) if not isinstance(args.get(k), str)]
-    if missing:
-        return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
-    t = args.get("timeout_s") if name == "bash" else None
+    if name != "bash":
+        return None
+    command = args.get("command")
+    commands = command if isinstance(command, list) else [command]
+    if not commands or not all(isinstance(c, str) and c.strip() and "\0" not in c for c in commands):
+        return "bash: expected a command or a nonempty list of commands; nothing was run"
+    if args.get("parallel_with"):
+        return "bash: put all commands in the command list; nothing was run"
+    width = args.get("max_concurrency", MAX_SHELLS)
+    if type(width) is not int or width < 1:
+        return "bash: max_concurrency must be a positive integer; nothing was run"
+    t = args.get("timeout_s")
     if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
         return "bash: timeout_s must be a number of seconds; nothing was run"
     return None
@@ -696,6 +714,19 @@ LOCAL_BUDGET_S = 24 * 60 * 60
 LOCAL_REFRESH_S = 12 * 60 * 60
 
 
+class ShellResult(NamedTuple):
+    code: int
+    killed: bool
+    duration: float
+    chars: int
+    text: str
+
+
+def kill_group(proc: subprocess.Popen) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
 class Cancelled(Exception):
     """The person stopped the turn (Agent.cancel from another thread)."""
 
@@ -757,8 +788,8 @@ class Agent:
         self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
         self._pending_summaries: list[str] = []
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
-        self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
-        self._proc: subprocess.Popen | None = None    # the running bash command, so cancel() can kill it
+        self._cancel_lock = threading.Lock() # synchronizes cancel() with process / socket registration
+        self._procs: set[subprocess.Popen] = set()
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
@@ -824,14 +855,11 @@ class Agent:
         """Stop the running turn: cut the model response, kill the running command; submit() raises Cancelled."""
         with self._cancel_lock:
             self._cancel.set()
-            proc, resp, abort = self._proc, self._resp, self._abort
+            procs, resp, abort = tuple(self._procs), self._resp, self._abort
         with self._inbox_lock:
             self._inbox_lock.notify_all()
-        if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+        for proc in procs:
+            kill_group(proc)
         if abort is not None:
             try:
                 abort()
@@ -1546,20 +1574,24 @@ class Agent:
         return True
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
-    def out_path(self, k: int) -> Path:
+    def out_path(self, k: int | str) -> Path:
         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
-        cmd = str(args.get("command") or "")
+        error = invalid_arguments("bash", args)
+        if error:
+            return error
+        command = args["command"]
+        commands = command if isinstance(command, list) else [command]
         raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
             self.cfg.get("bash_timeout_s") or 120)
         try:
             timeout = int(float(raw_timeout))
-        except (TypeError, ValueError):
-            return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the command was not run"
+        except (TypeError, ValueError, OverflowError):
+            return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; not run"
         if timeout < 1 or timeout > 86400:
             return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
         cwd = self.cfg.get("workdir") or "/app"
@@ -1567,53 +1599,91 @@ class Agent:
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
+        # A veto of even the last item must precede every side effect in the batch.
         if self.pre_bash_hook:
-            blocked = self.pre_bash_hook(cmd)
-            if blocked:
-                return f"bash: blocked by hook: {blocked}"
-        t1 = now()
+            for cmd in commands:
+                self._check_cancel()
+                blocked = self.pre_bash_hook(cmd)
+                if blocked:
+                    return f"bash: blocked by hook: {blocked}"
+
+        count = len(commands)
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        per_command = max(1, limit // count) if limit > 0 else limit
         shell = shutil.which("bash") or shutil.which("sh") or "bash"
+        paths = [outfile] if count == 1 else [self.out_path(f"{k}.{i+1}") for i in range(count)]
+
+        def run(i: int) -> ShellResult:
+            self._check_cancel()
+            try:
+                return self._run_shell(shell, commands[i], cwd, env, paths[i], timeout, per_command)
+            except OSError as exc:
+                if count == 1:
+                    raise
+                return ShellResult(1, False, 0, 0, f"bash: {exc}\n[exit 1, 0.0s]")
+
+        started = now()
+        if count == 1:
+            results = [run(0)]
+        else:
+            workers = min(count, MAX_SHELLS, args.get("max_concurrency", MAX_SHELLS))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                try:
+                    results = list(pool.map(run, range(count)))
+                except BaseException:
+                    self.cancel()  # interrupt live groups before the executor waits for them
+                    raise
+        self._check_cancel()
+        elapsed = now() - started
+        if self.post_bash_hook:
+            # Hooks are serial; a trailing success must not mask a failed check for last-status consumers.
+            for cmd, result in sorted(zip(commands, results), key=lambda pair: bool(pair[1].code)):
+                with contextlib.suppress(Exception):
+                    self.post_bash_hook(cmd, result.code, result.duration)
+        self.meta["bash_calls"] += count
+        rc = next((r.code for r in results if r.code), 0)
+        text = results[0].text
+        if count > 1:
+            text = "\n".join(f"[{i}/{count}] {r.text}" for i, r in enumerate(results, 1))
+            outfile.write_text(f"$ {command}\n{text}\n", encoding="utf-8")
+            for path, result in zip(paths, results):
+                if str(path) not in result.text:  # keep the full file if truncation linked to it
+                    with contextlib.suppress(OSError):
+                        path.unlink()
+            text += f"\n[exit {rc}, {elapsed:.1f}s]"
+        self.journal("tool_result", tool="bash", exit_code=rc, killed=any(r.killed for r in results),
+                     duration_s=round(elapsed, 1), chars=sum(r.chars for r in results), output=str(outfile))
+        return text
+
+    def _run_shell(self, shell: str, cmd: str, cwd: str, env: dict[str, str], outfile: Path, timeout: int,
+                   limit: int) -> ShellResult:
+        t1 = now()
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
-            argv = [shell, "-lc", cmd]
-            p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+            # Register under the same lock as Stop: a queued command cannot start after cancellation.
             with self._cancel_lock:
-                self._proc = p
-                cancelled = self._cancel.is_set()
-            if cancelled:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+                if self._cancel.is_set():
+                    raise Cancelled()
+                p = subprocess.Popen([shell, "-lc", cmd], cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+                self._procs.add(p)
             killed = False
             try:
                 rc = p.wait(timeout=timeout)
-            except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            except KeyboardInterrupt:
+                kill_group(p)
                 p.wait()
                 raise
             except subprocess.TimeoutExpired:
                 killed = True
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                kill_group(p)
                 rc = p.wait()
             finally:
                 with self._cancel_lock:
-                    self._proc = None
-        self._check_cancel()                   # cancel() killed it: the turn ends, the output is not shown to the model
+                    self._procs.discard(p)
+        self._check_cancel()
         dur = now() - t1
-        if self.post_bash_hook:
-            try:
-                self.post_bash_hook(cmd, rc, dur)
-            except Exception:  # noqa: BLE001
-                pass
         size = outfile.stat().st_size
         with open(outfile, "rb") as f:
             if size <= 4_000_000:
@@ -1625,11 +1695,10 @@ class Agent:
         text = raw.decode("utf-8", errors="replace")
         prefix = f"$ {cmd}\n"
         text = text[len(prefix):] if text.startswith(prefix) else text
-        self.meta["bash_calls"] += 1
-        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
-        shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
+        shown = truncate_middle(text, limit, str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
-        return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+        output = (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+        return ShellResult(rc, killed, dur, len(text), output)
 
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:

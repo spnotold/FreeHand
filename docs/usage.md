@@ -144,6 +144,14 @@ description and path, and reads the file itself when a task matches; nothing of 
 then. `freehand skills` (or `/skills`) lists what a session is told about. Without skills the first message is what
 it was. `/NAME` (a skill's name) asks the model to use that skill.
 
+### Independent shell commands
+
+The model can pass `bash` a single `command` string as before, or a list of independent commands. For example,
+`{"command": ["git status --short", "git diff --stat"], "description": "Inspect local changes"}` runs two shells
+and returns one result in list order. `max_concurrency` sets how many may run at a time (default: all, up to 64).
+They share files, not shell state. Each timeout starts at launch; stopping the turn also drops queued work.
+A failed command makes the batch fail, but does not skip its peers. Use `&&` in one string for dependent steps.
+
 ### Your own commands
 
 A Markdown file in `~/.freehand/commands/` (and, in a folder you trust, in `.freehand/commands/` of the repository)
